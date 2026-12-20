@@ -1,0 +1,36 @@
+# Secrets & local credentials (NEVER commit)
+.env
+*token.json
+token.json
+client_secrets.json
+
+# Generated media, caches & logs
+reels_pipeline/*/
+reels_pipeline/generated_reels.json
+**/__pycache__/
+*.pyc
+*.mp4
+*.wav
+*.mp3
+*.ass
+*.log
+
+# Heavy workspace asset/archive/agent & unrelated local files
+.agents/
+.claude/
+ai-video-editor/
+analysis/
+clipper/
+episodes/
+gold_reel/
+production_reel/
+output/
+tmp*/
+*.ipynb
+*.ps1
+CLAUDE.md
+filter_pillars.py
+skills-lock.json
+upload_both_reels.py
+uploads_log.json
+weekly_runner.py

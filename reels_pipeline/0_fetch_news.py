@@ -1,0 +1,423 @@
+"""
+Step 0: Autonomous news fetcher + Gemini JSON planner for StackMetric YouTube Shorts.
+Pulls live Tech/AI/Fintech RSS headlines, skips already-covered topics, picks the
+strongest data-driven story, and builds a verified 6-beat config matching 4_prepare_assets.py.
+
+Usage:
+  py reels_pipeline/0_fetch_news.py [--dry-run] [--mark-seen] [--output reels_pipeline/generated_reels.json]
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import sys
+import time
+import xml.etree.ElementTree as ET
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import httpx
+
+BASE = Path(__file__).resolve().parent
+ROOT = BASE.parent
+DEFAULT_OUT = BASE / "generated_reels.json"
+SEEN_PATH = BASE / "seen_news.json"
+UPLOAD_LOG_PATH = BASE / "upload_log.json"
+
+PALETTE = {
+    "CYAN": [0, 229, 255],
+    "GREEN": [34, 197, 94],
+    "RED": [239, 68, 68],
+    "AMBER": [245, 158, 11],
+    "BLUE": [59, 130, 246],
+    "PURPLE": [168, 85, 247],
+}
+VALID_KINDS = {"kpi_hero", "bar_chart", "line_trend", "flow_diagram", "split_compare", "timeline_steps"}
+GEMINI_MODELS = ("gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-flash-latest", "gemini-flash-lite-latest")
+
+RSS_FEEDS = [
+    ("TechCrunch", "https://techcrunch.com/feed/"),
+    ("GoogleNews-AI", "https://news.google.com/rss/search?q=AI+infrastructure+OR+OpenAI+OR+Anthropic+OR+Nvidia+revenue&hl=en-US&gl=US&ceid=US:en"),
+    ("GoogleNews-Fintech-India", "https://news.google.com/rss/search?q=RBI+fintech+OR+UPI+OR+India+semiconductor+OR+data+center+investment&hl=en-IN&gl=IN&ceid=IN:en"),
+    ("HackerNews", "https://hnrss.org/frontpage?count=15"),
+]
+
+
+def load_dotenv(env_path: Path) -> None:
+    if not env_path.is_file():
+        return
+    for raw in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+
+
+def clean_html(text: str) -> str:
+    txt = re.sub(r"<[^>]+>", " ", text or "")
+    txt = re.sub(r"\s+", " ", txt).strip()
+    return txt[:320]
+
+
+def norm_words(text: str) -> set[str]:
+    return {w for w in re.findall(r"[a-z0-9]+", (text or "").lower()) if len(w) > 2}
+
+
+def load_seen() -> dict:
+    if SEEN_PATH.is_file():
+        try:
+            data = json.loads(SEEN_PATH.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return {"hashes": data.get("hashes", []), "titles": data.get("titles", [])}
+        except Exception:
+            pass
+    return {"hashes": [], "titles": []}
+
+
+def already_covered(title: str, url: str, seen: dict, past_titles: list[str]) -> bool:
+    h = hashlib.sha256((url or title).encode("utf-8")).hexdigest()[:16]
+    if h in seen.get("hashes", []):
+        return True
+    cand = norm_words(title)
+    if not cand:
+        return True
+    for old in list(seen.get("titles", [])) + past_titles:
+        ow = norm_words(old)
+        if ow and len(cand & ow) / max(1, min(len(cand), len(ow))) >= 0.60:
+            return True
+    return False
+
+
+def fetch_candidates(seen: dict, past_titles: list[str]) -> list[dict]:
+    items = []
+    headers = {"User-Agent": "StackMetricNewsBot/1.0"}
+    for source, url in RSS_FEEDS:
+        try:
+            resp = httpx.get(url, headers=headers, timeout=15, follow_redirects=True)
+            resp.raise_for_status()
+            root = ET.fromstring(resp.text)
+            for item in root.findall(".//item")[:8]:
+                title = (item.findtext("title") or "").strip()
+                link = (item.findtext("link") or "").strip()
+                desc = clean_html(item.findtext("description") or "")
+                pub = (item.findtext("pubDate") or "").strip()
+                if not title or already_covered(title, link, seen, past_titles):
+                    continue
+                items.append({
+                    "source": source,
+                    "title": title,
+                    "link": link,
+                    "summary": desc,
+                    "pubDate": pub,
+                })
+        except Exception as e:
+            print(f"  WARN feed {source}: {e}", flush=True)
+    return items[:16]
+
+
+def next_publish_slot() -> str:
+    """Pick next open 13:30 UTC (19:00 IST) slot strictly after existing scheduled videos."""
+    now = datetime.now(timezone.utc)
+    candidate = datetime(now.year, now.month, now.day, 13, 30, 0, tzinfo=timezone.utc)
+    if candidate <= now + timedelta(minutes=30):
+        candidate += timedelta(days=1)
+
+    taken_dates: set[str] = set()
+    if UPLOAD_LOG_PATH.is_file():
+        try:
+            log = json.loads(UPLOAD_LOG_PATH.read_text(encoding="utf-8"))
+            for row in log:
+                pa = (row.get("publish_at") or "").strip()
+                if len(pa) >= 10:
+                    taken_dates.add(pa[:10])
+        except Exception:
+            pass
+
+    while candidate.strftime("%Y-%m-%d") in taken_dates:
+        candidate += timedelta(days=1)
+    return candidate.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def call_gemini(api_key: str, candidates: list[dict], publish_at: str) -> dict:
+    today_ymd = datetime.now(timezone.utc).strftime("%Y%m%d")
+    prompt = f"""You are the lead content producer for StackMetric (@stackmetric), a data-driven Tech Economics, AI Infrastructure, and Fintech YouTube Shorts channel.
+
+Pick the SINGLE highest-impact, most numeric/architecture-rich story from these live headlines:
+{json.dumps(candidates, indent=2)}
+
+Return ONE JSON object (no markdown fences) for a 40-50 second YouTube Short with this exact schema:
+{{
+  "picked_source_title": "<exact title from candidates>",
+  "picked_source_link": "<exact link from candidates>",
+  "id": "{today_ymd}_<short_snake_slug_max_20_chars>",
+  "title": "<curiosity + concrete metric title ending with #Shorts, max 95 chars>",
+  "description": "<line 1 hook <145 chars -> [Pinned Link]\\n\\nKey takeaways:\\n- bullet 1\\n- bullet 2\\n- bullet 3\\n\\nWeekly Brief (Newsletter): [Placeholder: stackmetric.substack.com]\\nAI Disclosure: Voiceover and motion charts assisted by AI tools.\\n\\nQuestion CTA?\\nFollow @stackmetric for visual fintech & AI architecture breakdowns.\\n#Tag1 #Tag2 #Tag3 #Shorts>",
+  "tags": ["Tag1", "Tag2", "Tag3", "Tag4", "Tag5", "StackMetric"],
+  "category": "Tech Economics",
+  "beats": [
+    {{
+      "text": "<14-22 crisp spoken words for Beat 1 hook, natural English, avoid acronyms without context>",
+      "tag": "<UPPERCASE 2-4 WORD PILL>",
+      "headline": "<Line 1 max 26 chars>\\n<Line 2 max 26 chars>",
+      "badge": "<UPPERCASE METRIC PILL max 30 chars>",
+      "accent": "CYAN",
+      "visual": {{ ... }}
+    }}
+  ]
+}}
+
+STRICT RULES:
+1. "beats" MUST contain EXACTLY 6 beats. Never repeat the same "visual.kind" twice in a row.
+2. Allowed "accent" names: "CYAN", "GREEN", "RED", "AMBER", "BLUE", "PURPLE".
+3. Allowed "visual" objects (STRICT FACTUAL GROUNDING: NEVER invent numbers, fake rivals like "Rival A", or alter currency units e.g. never turn Rs Crore into B! Only use "bar_chart" or "line_trend" when 2+ real numeric data points appear verbatim in the headline/summary above; otherwise use "flow_diagram", "split_compare", "timeline_steps", or text-based "kpi_hero" cards):
+   - {{"kind":"kpi_hero","hero":"$4.5B","hero_label":"SHORT UPPERCASE LABEL","cards":[["LBL1","VAL1","Sub1"],["LBL2","VAL2","Sub2"],["LBL3","VAL3","Sub3"]]}} (exactly 3 cards)
+   - {{"kind":"bar_chart","chart_title":"Short Chart Title","labels":["A","B","C"],"values":[10,25,40],"unit":"%","highlight_idx":2}} (3-4 bars, numeric values from story)
+   - {{"kind":"line_trend","chart_title":"Short Trend Title","x_labels":["2024","2025","2026"],"values":[12,28,45],"unit":"$B","threshold":30,"threshold_label":"Break-Even"}} (3-5 points from story)
+   - {{"kind":"flow_diagram","title":"Short Architecture Flow","nodes":[["Step 1 Title","Short subtitle","CYAN"],["Step 2 Title","Short subtitle","AMBER"],["Step 3 Title","Short subtitle","GREEN"]]}} (EXACTLY 3 nodes)
+   - {{"kind":"split_compare","left_title":"OLD MODEL","left_color":"RED","left_points":["Point 1","Point 2"],"right_title":"NEW SHIFT","right_color":"GREEN","right_points":["Point 1","Point 2"]}} (2-3 short points per side, <=42 chars each)
+   - {{"kind":"timeline_steps","title":"Short Rollout Timeline","steps":[["Q1","Milestone one","CYAN"],["Q2","Milestone two","BLUE"],["Q3","Milestone three","GREEN"]]}} (EXACTLY 3 steps)
+4. Total spoken length across the 6 beats should be 95-125 words (~42-50 seconds spoken). Double-check spelling on all headlines/badges (real English words only).
+5. Include "#Shorts" in "title" and keep title <= 95 chars. No '<' or '>' characters anywhere.
+6. Set "publish_at" to "{publish_at}" (returned verbatim or ignored since we set it).
+"""
+    last_err = None
+    for model in GEMINI_MODELS:
+        for attempt in (1, 2):
+            try:
+                resp = httpx.post(
+                    f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                    params={"key": api_key},
+                    json={
+                        "contents": [{"parts": [{"text": prompt}]}],
+                        "generationConfig": {
+                            "temperature": 0.35,
+                            "responseMimeType": "application/json",
+                        },
+                    },
+                    timeout=60,
+                )
+                if resp.status_code in (429, 503) and attempt == 1:
+                    time.sleep(3)
+                    continue
+                if resp.status_code >= 400:
+                    last_err = f"{model} HTTP {resp.status_code}: {resp.text[:240]}"
+                    print(f"  WARN Gemini {last_err}", flush=True)
+                    break
+                body = resp.json()
+                txt = body["candidates"][0]["content"]["parts"][0]["text"]
+                data = json.loads(txt)
+                print(f"  OK Gemini planned story using {model}", flush=True)
+                return data
+            except Exception as e:
+                last_err = f"{model}: {e}"
+                print(f"  WARN Gemini {last_err}", flush=True)
+                break
+    raise RuntimeError(f"All Gemini models failed: {last_err}")
+
+
+def color_rgb(name_or_rgb, default="CYAN") -> list[int]:
+    if isinstance(name_or_rgb, (list, tuple)) and len(name_or_rgb) == 3:
+        return [int(c) for c in name_or_rgb]
+    return PALETTE.get(str(name_or_rgb).upper(), PALETTE[default])
+
+
+def normalize_visual(vis: dict, idx: int) -> dict:
+    kind = vis.get("kind", "kpi_hero")
+    if kind not in VALID_KINDS:
+        kind = "kpi_hero"
+
+    if kind == "kpi_hero":
+        cards = []
+        for c in (vis.get("cards") or [])[:3]:
+            if isinstance(c, (list, tuple)) and len(c) >= 3:
+                cards.append([str(c[0])[:18], str(c[1])[:16], str(c[2])[:20]])
+        while len(cards) < 3:
+            cards.append(["METRIC", "LIVE", "Tracked"])
+        return {
+            "kind": "kpi_hero",
+            "hero": str(vis.get("hero") or "NEW")[:14],
+            "hero_label": str(vis.get("hero_label") or "KEY MARKET METRIC")[:54].upper(),
+            "cards": cards,
+        }
+
+    if kind == "bar_chart":
+        labels = [str(x)[:16] for x in (vis.get("labels") or ["Prev", "Now", "Target"])[:4]]
+        vals = [float(v) for v in (vis.get("values") or [10, 20, 30])[:len(labels)]]
+        while len(vals) < len(labels):
+            vals.append(1.0)
+        if all(v == 0 for v in vals):
+            vals[-1] = 1.0
+        hi = int(vis.get("highlight_idx", len(vals) - 1)) % len(vals)
+        return {
+            "kind": "bar_chart",
+            "chart_title": str(vis.get("chart_title") or "Market Breakdown")[:48],
+            "labels": labels,
+            "values": vals,
+            "unit": str(vis.get("unit") or "")[:6],
+            "highlight_idx": hi,
+        }
+
+    if kind == "line_trend":
+        xl = [str(x)[:12] for x in (vis.get("x_labels") or ["T-2", "T-1", "Now"])[:5]]
+        vals = [float(v) for v in (vis.get("values") or [10, 15, 22])[:len(xl)]]
+        while len(vals) < len(xl):
+            vals.append(vals[-1] if vals else 1.0)
+        out = {
+            "kind": "line_trend",
+            "chart_title": str(vis.get("chart_title") or "Growth Trajectory")[:48],
+            "x_labels": xl,
+            "values": vals,
+            "unit": str(vis.get("unit") or "")[:6],
+        }
+        if vis.get("threshold") is not None:
+            out["threshold"] = float(vis["threshold"])
+            out["threshold_label"] = str(vis.get("threshold_label") or "Benchmark")[:22]
+        return out
+
+    if kind == "flow_diagram":
+        nodes = []
+        for n in (vis.get("nodes") or [])[:3]:
+            if isinstance(n, (list, tuple)) and len(n) >= 3:
+                nodes.append([str(n[0])[:30], str(n[1])[:46], color_rgb(n[2])])
+        while len(nodes) < 3:
+            nodes.append(["Step", "Execution milestone", PALETTE["CYAN"]])
+        return {
+            "kind": "flow_diagram",
+            "title": str(vis.get("title") or "System Flow")[:44],
+            "nodes": nodes,
+        }
+
+    if kind == "split_compare":
+        lp = [str(x)[:48] for x in (vis.get("left_points") or ["Legacy approach", "Higher friction"])[:3]]
+        rp = [str(x)[:48] for x in (vis.get("right_points") or ["New architecture", "Faster rollout"])[:3]]
+        return {
+            "kind": "split_compare",
+            "left_title": str(vis.get("left_title") or "BEFORE")[:18],
+            "left_color": color_rgb(vis.get("left_color"), "RED"),
+            "left_points": lp,
+            "right_title": str(vis.get("right_title") or "AFTER")[:18],
+            "right_color": color_rgb(vis.get("right_color"), "GREEN"),
+            "right_points": rp,
+        }
+
+    steps = []
+    for s in (vis.get("steps") or [])[:3]:
+        if isinstance(s, (list, tuple)) and len(s) >= 3:
+            steps.append([str(s[0])[:24], str(s[1])[:46], color_rgb(s[2])])
+    while len(steps) < 3:
+        steps.append(["NEXT", "Rollout phase", PALETTE["BLUE"]])
+    return {
+        "kind": "timeline_steps",
+        "title": str(vis.get("title") or "Rollout Roadmap")[:44],
+        "steps": steps,
+    }
+
+
+def validate_and_normalize(raw: dict, publish_at: str) -> tuple[dict, str, str]:
+    today = datetime.now(timezone.utc).strftime("%Y%m%d")
+    slug = re.sub(r"[^a-z0-9_]+", "_", str(raw.get("id") or "auto_story").lower()).strip("_")
+    if not slug.startswith(today):
+        slug = f"{today}_{slug}"
+    slug = slug[:30].rstrip("_")
+
+    title = re.sub(r"[<>]", "", str(raw.get("title") or "Tech & Market Breakdown #Shorts")).strip()
+    if "#Shorts" not in title and "#shorts" not in title:
+        title = title[:92].rstrip() + " #Shorts"
+    title = title[:100]
+
+    desc = re.sub(r"[<>]", "", str(raw.get("description") or "")).strip()
+    if "@stackmetric" not in desc:
+        desc += "\n\nFollow @stackmetric for visual fintech & AI architecture breakdowns."
+    if "AI Disclosure:" not in desc:
+        desc += "\nAI Disclosure: Voiceover and motion charts assisted by AI tools."
+    if len(desc) < 130:
+        desc = f"{title}\n\n{desc}\n#TechEconomics #AI #Fintech #Shorts"
+
+    tags = [re.sub(r"[<>]", "", str(t)).strip() for t in (raw.get("tags") or []) if str(t).strip()]
+    if "StackMetric" not in tags:
+        tags.append("StackMetric")
+    tags = tags[:9]
+
+    raw_beats = raw.get("beats") or []
+    if len(raw_beats) != 6:
+        raise ValueError(f"Expected exactly 6 beats, got {len(raw_beats)}")
+
+    beats = []
+    acc_cycle = ["CYAN", "GREEN", "AMBER", "BLUE", "PURPLE", "CYAN"]
+    for i, b in enumerate(raw_beats):
+        txt = re.sub(r"\s+", " ", re.sub(r"[<>]", "", str(b.get("text") or ""))).strip()
+        if len(txt.split()) < 6:
+            raise ValueError(f"Beat {i+1} speech too short: {txt!r}")
+        hl_lines = [ln.strip()[:28] for ln in str(b.get("headline") or "Key Shift").splitlines() if ln.strip()]
+        headline = "\n".join(hl_lines[:2]) if hl_lines else "Key Market Shift"
+        beats.append({
+            "text": txt,
+            "tag": str(b.get("tag") or "STACKMETRIC")[:28].upper(),
+            "headline": headline,
+            "badge": str(b.get("badge") or "STACKMETRIC DATA")[:32].upper(),
+            "accent": color_rgb(b.get("accent"), acc_cycle[i % len(acc_cycle)]),
+            "visual": normalize_visual(b.get("visual") or {}, i),
+        })
+
+    reel = {
+        "id": slug,
+        "title": title,
+        "description": desc,
+        "tags": tags,
+        "publish_at": publish_at,
+        "category": str(raw.get("category") or "Tech Economics"),
+        "beats": beats,
+    }
+    return reel, str(raw.get("picked_source_title") or title), str(raw.get("picked_source_link") or "")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--dry-run", action="store_true", help="Do not update seen_news.json")
+    parser.add_argument("--mark-seen", action="store_true", help="Persist chosen news item to seen_news.json")
+    parser.add_argument("--output", default=str(DEFAULT_OUT), help="Output JSON config path")
+    args = parser.parse_args()
+
+    load_dotenv(ROOT / ".env")
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError("Missing GEMINI_API_KEY environment variable.")
+
+    seen = load_seen()
+    past_titles = []
+    if UPLOAD_LOG_PATH.is_file():
+        try:
+            past_titles = [e.get("title", "") for e in json.loads(UPLOAD_LOG_PATH.read_text(encoding="utf-8"))]
+        except Exception:
+            pass
+
+    candidates = fetch_candidates(seen, past_titles)
+    if not candidates:
+        raise RuntimeError("No fresh unseen RSS headlines fetched.")
+    print(f"Fetched {len(candidates)} fresh news candidates.", flush=True)
+
+    publish_at = next_publish_slot()
+    raw_plan = call_gemini(api_key, candidates, publish_at)
+    reel, src_title, src_link = validate_and_normalize(raw_plan, publish_at)
+
+    out_path = Path(args.output)
+    out_path.write_text(json.dumps([reel], indent=2, ensure_ascii=False), encoding="utf-8")
+    print(f"OK Generated Short config -> {out_path}", flush=True)
+    print(f"   ID: {reel['id']} | Slot: {reel['publish_at']}", flush=True)
+    print(f"   Title ({len(reel['title'])}c): {reel['title']}", flush=True)
+    print(f"   Source: {src_title}", flush=True)
+
+    if args.mark_seen and not args.dry_run:
+        h = hashlib.sha256((src_link or src_title).encode("utf-8")).hexdigest()[:16]
+        seen["hashes"].append(h)
+        seen["titles"].append(src_title)
+        seen["hashes"] = seen["hashes"][-300:]
+        seen["titles"] = seen["titles"][-300:]
+        SEEN_PATH.write_text(json.dumps(seen, indent=2, ensure_ascii=False), encoding="utf-8")
+        print(f"Updated seen_news.json ({len(seen['titles'])} tracked stories).", flush=True)
+
+
+if __name__ == "__main__":
+    main()
