@@ -93,6 +93,33 @@ def already_covered(title: str, url: str, seen: dict, past_titles: list[str]) ->
 
 
 BAD_DOMAINS = ("shattered.io", "einpresswire.com", "accesswire.com", "globenewswire.com")
+VIRAL_ENTITIES = {
+    "nvidia", "nvda", "openai", "apple", "google", "alphabet", "tesla", "spacex",
+    "meta", "microsoft", "amazon", "anthropic", "rbi", "upi", "india", "bitcoin", "tsmc", "amd",
+}
+VIRAL_TRIGGERS = (
+    "$", "₹", "%", "billion", "million", "trillion", "crore", "ban", "curbs",
+    "lawsuit", "settlement", "surge", "plunge", "crash", "drop", "double", "cut",
+    "warn", "warning", "risk", "trap", "secret", "bill", "tariff", "tax", "audit", "delay",
+)
+
+
+def viral_score(item: dict) -> int:
+    """Rank news candidates by VVSA / viral economics triggers (numbers + top entities + conflict)."""
+    txt = f"{item.get('title', '')} {item.get('summary', '')}".lower()
+    score = 0
+    if re.search(r"(\$|₹|\d+%|\b\d+\s*(billion|million|trillion|crore|b|m)\b)", txt):
+        score += 25
+    score += 12 * sum(1 for ent in VIRAL_ENTITIES if re.search(rf"\b{re.escape(ent)}\b", txt))
+    score += 8 * sum(1 for trig in VIRAL_TRIGGERS if trig in txt)
+    if item.get("source") in ("HackerNews", "CNBC-Tech", "TechCrunch"):
+        score += 6
+    return score
+
+
+def primary_entities(text: str) -> set[str]:
+    low = (text or "").lower()
+    return {ent for ent in VIRAL_ENTITIES if re.search(rf"\b{re.escape(ent)}\b", low)}
 
 
 def fetch_candidates(seen: dict, past_titles: list[str]) -> list[dict]:
@@ -110,15 +137,20 @@ def fetch_candidates(seen: dict, past_titles: list[str]) -> list[dict]:
                 pub = (item.findtext("pubDate") or "").strip()
                 if not title or any(bd in link.lower() for bd in BAD_DOMAINS) or already_covered(title, link, seen, past_titles):
                     continue
-                items.append({
+                row = {
                     "source": source,
                     "title": title,
                     "link": link,
                     "summary": desc,
                     "pubDate": pub,
-                })
+                }
+                row["_score"] = viral_score(row)
+                items.append(row)
         except Exception as e:
             print(f"  WARN feed {source}: {e}", flush=True)
+    items.sort(key=lambda x: x["_score"], reverse=True)
+    for row in items:
+        row.pop("_score", None)
     return items[:28]
 
 
@@ -182,13 +214,13 @@ Return ONE JSON object (no markdown fences) for a punchy 28-36 second high-reten
   "picked_source_title": "<exact title from candidates>",
   "picked_source_link": "<exact link from candidates>",
   "id": "{today_ymd}_<short_snake_slug_max_20_chars>",
-  "title": "<curiosity + concrete metric title ending with #Shorts, max 95 chars>",
-  "description": "<line 1 hook <145 chars with concrete fact\\n\\nKey takeaways:\\n- bullet 1\\n- bullet 2\\n- bullet 3\\n\\nAI Disclosure: Voiceover and motion charts assisted by AI tools.\\n\\nQuestion CTA?\\nFollow @stackmetric for visual fintech & AI architecture breakdowns.\\n#Tag1 #Tag2 #Tag3 #Shorts>",
+  "title": "<mobile-safe <58 char core curiosity + concrete metric title + #Shorts, max 72 chars total>",
+  "description": "<StackMetric Daily Brief — <100 char hook verdict> Subscribe for daily 30s AI & fintech breakdowns!\\n\\nKey takeaways:\\n- bullet 1\\n- bullet 2\\n- bullet 3\\n\\nDebate: <short polarizing 1-line question>?\\nAI Disclosure: Voiceover and motion charts assisted by AI tools.\\nMore Breakdowns: youtube.com/@stackmetric/shorts\\n#Tag1 #Tag2 #Tag3 #Shorts>",
   "tags": ["Tag1", "Tag2", "Tag3", "Tag4", "Tag5", "StackMetric"],
   "category": "Tech Economics",
   "beats": [
     {{
-      "text": "<11-18 crisp spoken words; Beat 1 MUST name the entity + shock metric in the first 6 words — NO throat-clearing intros>",
+      "text": "<11-18 crisp spoken words; Beat 1 MUST name the entity + shock metric in the first 5 words — NO throat-clearing intros>",
       "tag": "<UPPERCASE 2-4 WORD PILL>",
       "headline": "<Line 1 max 24 chars>\\n<Line 2 max 24 chars>",
       "badge": "<UPPERCASE METRIC PILL max 28 chars>",
@@ -198,15 +230,16 @@ Return ONE JSON object (no markdown fences) for a punchy 28-36 second high-reten
   ]
 }}
 
-STRICT RETENTION & FACTUAL RULES:
+STRICT VIRAL, SUBSCRIBER & RETENTION RULES:
 1. "beats" MUST contain EXACTLY 6 beats:
-   - Beat 1 (0-3s Hook): Instant payoff/conflict + named company/stat in first 6 words. Zero greetings or "The latest report says...".
-   - Beat 2-3 (Mechanism/Proof): Concrete mechanism & real numbers from the news.
-   - Beat 4 (Pattern Interrupt / Catch): Escalate tension ("Here is the hidden catch..." / business trade-off) to prevent mid-video drop-off.
-   - Beat 5 (Market Impact): Who wins or loses financially.
-   - Beat 6 (Seamless Loop Twist): NEVER say "Follow StackMetric" or "Subscribe now" in spoken audio or badge! End with a sharp final verdict that naturally loops back into Beat 1. Put follow CTAs only in "description".
-2. Never repeat the same "visual.kind" twice in a row. Allowed "accent" names: "CYAN", "GREEN", "RED", "AMBER", "BLUE", "PURPLE".
-3. Allowed "visual" objects (STRICT FACTUAL GROUNDING: NEVER invent numbers, fake rivals like "Rival A", or alter currency units e.g. never turn Rs Crore into B! Only use "bar_chart" or "line_trend" when 2+ real numeric data points appear verbatim in the headline/summary above; otherwise use "flow_diagram", "split_compare", "timeline_steps", or text-based "kpi_hero" cards):
+   - Beat 1 (0-3s VVSA Shock Hook): Drop entity + dollar/conflict figure inside the first 5 words using contrarian/loss-aversion tension (NEVER "The latest report says..."). Pair with crisp concrete hero ("$10M", "-60%", "vs $0" — NEVER generic "100%", "DATA", "INFO", "NEW", "SIGNING").
+   - Beat 2-3 (Mechanism + Escalation): Concrete mechanism & real numbers from the news.
+   - Beat 4 (Pattern Interrupt / Catch): Contrarian shift ("Wait—here is the hidden catch..." / margin trap) to stop mid-video swipe.
+   - Beat 5 (Financial Winner/Loser): Who wins or loses money right now.
+   - Beat 6 (Seamless Loop + Comment Trigger): Spoken audio MUST smoothly loop back into Beat 1's opening premise (e.g. ending on an open causal bridge like "...which explains the exact shock hit..." and NEVER "Follow StackMetric" or "Subscribe now"). Put a 2-sided polarizing debate question in Beat 6's "badge" (e.g., "OVERVALUED OR FAIR? COMMENT", "SMART BET OR TRAP? COMMENT") to drive comment replies during loop replay!
+2. Packaging Lint: "title" core before "#Shorts" <= 58 chars (total <= 72 chars) so mobile Shorts shelves never truncate the hook, max 2 ALL-CAPS words in title.
+3. Never repeat the same "visual.kind" twice in a row. Allowed "accent" names: "CYAN", "GREEN", "RED", "AMBER", "BLUE", "PURPLE".
+4. Allowed "visual" objects (STRICT FACTUAL GROUNDING: NEVER invent numbers, fake rivals like "Rival A", generic "100%", or alter currency units! Only use "bar_chart" or "line_trend" when 2+ real numeric data points appear verbatim in the headline/summary above; otherwise use "flow_diagram", "split_compare", "timeline_steps", or text/contrast "kpi_hero" cards):
    - {{"kind":"kpi_hero","hero":"$4.5B","hero_label":"SHORT UPPERCASE LABEL","cards":[["LBL1","VAL1","Sub1"],["LBL2","VAL2","Sub2"],["LBL3","VAL3","Sub3"]]}} (exactly 3 cards)
    - {{"kind":"bar_chart","chart_title":"Short Chart Title","labels":["A","B","C"],"values":[10,25,40],"unit":"%","highlight_idx":2}} (3-4 bars, numeric values from story)
    - {{"kind":"line_trend","chart_title":"Short Trend Title","x_labels":["2024","2025","2026"],"values":[12,28,45],"unit":"$B","threshold":30,"threshold_label":"Break-Even"}} (3-5 points from story)
@@ -387,11 +420,14 @@ def validate_and_normalize(raw: dict, publish_at: str) -> tuple[dict, str, str]:
             raise ValueError(f"Beat {i+1} speech too short: {txt!r}")
         hl_lines = [ln.strip()[:28] for ln in str(b.get("headline") or "Key Shift").splitlines() if ln.strip()]
         headline = "\n".join(hl_lines[:2]) if hl_lines else "Key Market Shift"
+        badge = str(b.get("badge") or "STACKMETRIC DATA")[:32].upper()
+        if i == 5 and any(k in badge for k in ("SUBSCRIBE", "FOLLOW")):
+            badge = "SMART PLAY OR TRAP? COMMENT"
         beats.append({
             "text": txt,
             "tag": str(b.get("tag") or "STACKMETRIC")[:28].upper(),
             "headline": headline,
-            "badge": str(b.get("badge") or "STACKMETRIC DATA")[:32].upper(),
+            "badge": badge,
             "accent": color_rgb(b.get("accent"), acc_cycle[i % len(acc_cycle)]),
             "visual": normalize_visual(b.get("visual") or {}, i),
         })
@@ -440,18 +476,21 @@ def main():
     picked_records = []
     taken_isos: list[str] = []
     used_ids: set[str] = set()
+    used_entities: set[str] = set()
     batch_seen = {"hashes": list(seen["hashes"]), "titles": list(seen["titles"])}
 
     for idx in range(count):
         avail = [c for c in candidates if not already_covered(c["title"], c["link"], batch_seen, past_titles)]
-        if not avail:
+        diverse_avail = [c for c in avail if not (primary_entities(c["title"]) & used_entities)]
+        pool = diverse_avail if len(diverse_avail) >= 3 else avail
+        if not pool:
             if idx == 0:
                 raise RuntimeError("No unseen candidates available.")
             print(f"  STOP batch at {idx}/{count}: exhausted distinct fresh candidates.", flush=True)
             break
 
         publish_at = next_publish_slot(extra_taken_iso=taken_isos, slot_mode=args.slot_mode)
-        raw_plan = call_gemini(api_key, avail[:16], publish_at)
+        raw_plan = call_gemini(api_key, pool[:16], publish_at)
         reel, src_title, src_link = validate_and_normalize(raw_plan, publish_at)
 
         base_id = reel["id"]
@@ -459,6 +498,7 @@ def main():
             reel["id"] = f"{base_id[:27]}_{idx + 1}"
         used_ids.add(reel["id"])
         taken_isos.append(publish_at)
+        used_entities.update(primary_entities(src_title))
         reels_out.append(reel)
         picked_records.append((src_title, src_link))
 

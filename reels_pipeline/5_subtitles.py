@@ -11,10 +11,9 @@ from reels_pipeline.reel_configs import REELS
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 
-# MarginV=415 puts baseline around y=1505 (strictly >=410px from bottom edge and inside y=1280..1580 safe zone:
-# badge ends at y=1222, player UI sits below y=1510..1650).
-# PrimaryColour = active highlighted karaoke word (Neon Yellow #FFE600 -> &H0000E6FF)
-# SecondaryColour = upcoming words in phrase (Crisp White -> &H00FFFFFF)
+# MarginV=495 places baseline around y=1425 (closer to the y=1222 badge to reduce eye travel
+# while keeping >95px clearance above YouTube/IG bottom player UI at y>=1520).
+# PrimaryColour = active highlighted karaoke word; SecondaryColour = upcoming words in phrase.
 ASS_HEADER = """[Script Info]
 Title: StackMetric Shorts Subtitles
 ScriptType: v4.00+
@@ -25,8 +24,8 @@ PlayResY: 1920
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: PhrasePop,Arial,60,&H0000E6FF,&H00FFFFFF,&H00090D16,&HD8090D16,-1,0,0,0,100,100,0.5,0,1,4,2,2,64,64,415,1
-Style: HookImpact,Georgia,66,&H0000FFD4,&H00FFFFFF,&H00090D16,&HD8090D16,-1,-1,0,0,100,100,1.0,0,1,5,3,2,64,64,415,1
+Style: PhrasePop,Arial,62,&H0000E6FF,&H00FFFFFF,&H00090D16,&HD8090D16,-1,0,0,0,100,100,0.5,0,1,4,2,2,64,64,495,1
+Style: HookImpact,Arial,66,&H00FFF000,&H00FFFFFF,&H00090D16,&HD8090D16,-1,0,0,0,100,100,0.8,0,1,5,3,2,64,64,495,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text

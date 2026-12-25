@@ -98,8 +98,8 @@ def make_dark_backdrop(accent: tuple[int, int, int]) -> Image.Image:
     return img
 
 
-def render_matplotlib_chart(spec: dict, accent: tuple[int, int, int]) -> Image.Image:
-    """Render high-DPI dark vector bar_chart or line_trend matching exact stage size."""
+def render_matplotlib_chart(spec: dict, accent: tuple[int, int, int], step: int | None = None) -> Image.Image:
+    """Render high-DPI dark vector bar_chart or line_trend with optional progressive reveal."""
     fig_w, fig_h, dpi = STAGE_W / 150.0, STAGE_H / 150.0, 150
     fig, ax = plt.subplots(figsize=(fig_w, fig_h), dpi=dpi)
     fig.patch.set_facecolor("#0F172A")
@@ -117,11 +117,16 @@ def render_matplotlib_chart(spec: dict, accent: tuple[int, int, int]) -> Image.I
         vals = spec["values"]
         hi = spec.get("highlight_idx", len(vals) - 1)
         unit = spec.get("unit", "")
+        max_lit = len(vals) - 1 if step is None else min(len(vals) - 1, max(0, int(round((step + 1) * len(vals) / 3.0)) - 1))
         colors = [acc_hex if i == hi else slate_hex for i in range(len(vals))]
         bars = ax.bar(labels, vals, color=colors, width=0.52, edgecolor="#1E293B", linewidth=1.2, zorder=3)
+        for i, b in enumerate(bars):
+            b.set_alpha(1.0 if i <= max_lit else 0.22)
         max_v = max(vals) if vals else 1
         ax.set_ylim(0, max_v * 1.24)
         for i, (b, v) in enumerate(zip(bars, vals)):
+            if i > max_lit:
+                continue
             lbl = f"{unit}{v:g}" if unit == "$" or unit.startswith("$") else f"{v:g}{unit}"
             if unit == "$B":
                 lbl = f"${v:g}B"
@@ -142,15 +147,18 @@ def render_matplotlib_chart(spec: dict, accent: tuple[int, int, int]) -> Image.I
         vmin, vmax = min(vals), max(vals)
         pad = max(1.0, (vmax - vmin) * 0.25)
         ax.set_ylim(vmin - pad * 0.8, vmax + pad * 1.1)
-        ax.plot(xs, vals, color=acc_hex, linewidth=4.0, marker="o", markersize=11,
+        ax.plot(xs, vals, color=slate_hex, linewidth=2.0, linestyle=":", alpha=0.45, zorder=1)
+        k_pts = len(vals) if step is None else min(len(vals), max(2 if step == 0 else 3, int(round(len(vals) * (step + 1) / 3.0))))
+        px, pv = xs[:k_pts], vals[:k_pts]
+        ax.plot(px, pv, color=acc_hex, linewidth=4.0, marker="o", markersize=11,
                 markerfacecolor="#FFFFFF", markeredgecolor=acc_hex, markeredgewidth=3.0, zorder=4)
-        ax.fill_between(xs, vmin - pad * 0.8, vals, color=acc_hex, alpha=0.16, zorder=2)
-        if spec.get("threshold") is not None:
+        ax.fill_between(px, vmin - pad * 0.8, pv, color=acc_hex, alpha=0.16, zorder=2)
+        if spec.get("threshold") is not None and (step is None or step >= 1):
             th = spec["threshold"]
             ax.axhline(th, color="#F43F5E", linestyle="--", linewidth=2.0, alpha=0.85, zorder=3)
             if spec.get("threshold_label"):
                 ax.text(0.02, th + pad * 0.08, spec["threshold_label"], color="#FDA4AF", fontsize=11, fontweight="bold")
-        for x, v in zip(xs, vals):
+        for x, v in zip(px, pv):
             lbl = f"${v:g}B" if unit == "$B" else (f"{v:,}" if v >= 1000 and not unit else f"{v:g}{unit}")
             ax.text(
                 x, v + pad * 0.22, lbl,
@@ -176,16 +184,19 @@ def render_matplotlib_chart(spec: dict, accent: tuple[int, int, int]) -> Image.I
     return Image.open(buf).convert("RGBA").resize((STAGE_W, STAGE_H), Image.Resampling.LANCZOS)
 
 
-def render_stage_graphic(spec: dict, accent: tuple[int, int, int]) -> Image.Image:
-    """Create crisp 936x720 visual card matching beat visual specification."""
+def render_stage_graphic(spec: dict, accent: tuple[int, int, int], step: int | None = None) -> Image.Image:
+    """Create crisp 936x720 visual card with optional sub-beat progressive highlight stage (0/1/2)."""
     kind = spec["kind"]
     if kind in ("bar_chart", "line_trend"):
         canvas = Image.new("RGBA", (STAGE_W, STAGE_H), (15, 23, 42, 245))
-        chart = render_matplotlib_chart(spec, accent)
+        chart = render_matplotlib_chart(spec, accent, step=step)
         canvas.alpha_composite(chart, (0, 0))
     else:
         canvas = Image.new("RGBA", (STAGE_W, STAGE_H), (15, 23, 42, 242))
         d = ImageDraw.Draw(canvas, "RGBA")
+
+        def dim(rgba: tuple[int, int, int, int], lit: bool) -> tuple[int, int, int, int]:
+            return rgba if lit else (rgba[0] // 2 + 12, rgba[1] // 2 + 18, rgba[2] // 2 + 28, max(70, rgba[3] // 3))
 
         if kind == "kpi_hero":
             f_lbl = fit_text(d, spec["hero_label"], STAGE_W - 80, 26, 20, bold=True)
@@ -196,8 +207,7 @@ def render_stage_graphic(spec: dict, accent: tuple[int, int, int]) -> Image.Imag
             bb_h = d.textbbox((0, 0), spec["hero"], font=f_hero)
             hw, hh = bb_h[2] - bb_h[0], bb_h[3] - bb_h[1]
             hx, hy = (STAGE_W - hw) // 2, 130 + max(0, (240 - hh) // 2)
-            # Soft accent glow behind hero stat
-            d.rounded_rectangle([56, 120, STAGE_W - 56, 405], radius=24, fill=(22, 33, 56, 235), outline=(*accent, 140), width=2)
+            d.rounded_rectangle([56, 120, STAGE_W - 56, 405], radius=24, fill=(22, 33, 56, 235), outline=(*accent, 180), width=2)
             d.text((hx, hy), spec["hero"], font=f_hero, fill=(*accent, 255))
 
             cards = spec.get("cards", [])
@@ -205,16 +215,19 @@ def render_stage_graphic(spec: dict, accent: tuple[int, int, int]) -> Image.Imag
             gap = 20
             cw = (STAGE_W - 96 - gap * (n - 1)) // n
             for i, (c_lbl, c_val, c_sub) in enumerate(cards):
+                lit = step is None or i <= step
+                active = step is not None and i == step
                 cx = 48 + i * (cw + gap)
                 cy = 445
-                d.rounded_rectangle([cx, cy, cx + cw, cy + 215], radius=18, fill=(24, 34, 54, 255), outline=(51, 65, 85, 255), width=2)
-                d.rectangle([cx + 22, cy + 16, cx + cw - 22, cy + 22], fill=(*accent, 230))
+                outline_c = (*accent, 230) if active else dim((71, 85, 105, 255), lit)
+                d.rounded_rectangle([cx, cy, cx + cw, cy + 215], radius=18, fill=dim((24, 34, 54, 255), lit), outline=outline_c, width=3 if active else 2)
+                d.rectangle([cx + 22, cy + 16, cx + cw - 22, cy + 22], fill=dim((*accent, 235), lit))
                 f1 = fit_text(d, c_lbl, cw - 32, 24, 18, bold=True)
                 f2 = fit_text(d, c_val, cw - 32, 48, 28, bold=True)
                 f3 = fit_text(d, c_sub, cw - 32, 24, 18, bold=False)
-                d.text((cx + 20, cy + 40), c_lbl, font=f1, fill=(148, 163, 184, 255))
-                d.text((cx + 20, cy + 88), c_val, font=f2, fill=(255, 255, 255, 255))
-                d.text((cx + 20, cy + 158), c_sub, font=f3, fill=(*accent, 255))
+                d.text((cx + 20, cy + 40), c_lbl, font=f1, fill=dim((148, 163, 184, 255), lit))
+                d.text((cx + 20, cy + 88), c_val, font=f2, fill=dim((255, 255, 255, 255), lit))
+                d.text((cx + 20, cy + 158), c_sub, font=f3, fill=dim((*accent, 255), lit))
 
         elif kind == "flow_diagram":
             ft = fit_text(d, spec["title"], STAGE_W - 80, 30, 22, bold=True)
@@ -224,48 +237,52 @@ def render_stage_graphic(spec: dict, accent: tuple[int, int, int]) -> Image.Imag
             box_h = 148
             arrow_gap = 46
             for i, (title, sub, col) in enumerate(nodes):
+                lit = step is None or i <= step
                 ny = top_y + i * (box_h + arrow_gap)
-                d.rounded_rectangle([56, ny, STAGE_W - 56, ny + box_h], radius=20, fill=(22, 33, 56, 255), outline=(*col, 210), width=3)
-                d.rounded_rectangle([56, ny, 76, ny + box_h], radius=6, fill=(*col, 255))
+                d.rounded_rectangle([56, ny, STAGE_W - 56, ny + box_h], radius=20, fill=dim((22, 33, 56, 255), lit), outline=dim((*col, 220), lit), width=3)
+                d.rounded_rectangle([56, ny, 76, ny + box_h], radius=6, fill=dim((*col, 255), lit))
                 f_n = fit_text(d, title, STAGE_W - 180, 38, 26, bold=True)
                 f_s = fit_text(d, sub, STAGE_W - 180, 27, 20, bold=False)
-                d.text((104, ny + 30), title, font=f_n, fill=(255, 255, 255, 255))
-                d.text((104, ny + 84), sub, font=f_s, fill=(186, 198, 216, 255))
+                d.text((104, ny + 30), title, font=f_n, fill=dim((255, 255, 255, 255), lit))
+                d.text((104, ny + 84), sub, font=f_s, fill=dim((186, 198, 216, 255), lit))
                 if i < len(nodes) - 1:
+                    a_lit = step is None or i < step
                     ax_mid = STAGE_W // 2
                     ay1, ay2 = ny + box_h + 6, ny + box_h + arrow_gap - 6
-                    d.line([(ax_mid, ay1), (ax_mid, ay2 - 8)], fill=(*col, 230), width=5)
-                    d.polygon([(ax_mid - 12, ay2 - 12), (ax_mid + 12, ay2 - 12), (ax_mid, ay2 + 2)], fill=(*col, 230))
+                    a_col = dim((*col, 230), a_lit)
+                    d.line([(ax_mid, ay1), (ax_mid, ay2 - 8)], fill=a_col, width=5)
+                    d.polygon([(ax_mid - 12, ay2 - 12), (ax_mid + 12, ay2 - 12), (ax_mid, ay2 + 2)], fill=a_col)
 
         elif kind == "split_compare":
             col_w = 408
             gap = 48
             lx, rx = 36, 36 + col_w + gap
-            for x0, title, col, pts in [
-                (lx, spec["left_title"], spec["left_color"], spec["left_points"]),
-                (rx, spec["right_title"], spec["right_color"], spec["right_points"]),
-            ]:
-                d.rounded_rectangle([x0, 36, x0 + col_w, STAGE_H - 36], radius=22, fill=(20, 30, 48, 255), outline=(*col, 190), width=3)
-                d.rounded_rectangle([x0, 36, x0 + col_w, 122], radius=22, fill=(*col, 230))
-                d.rectangle([x0, 96, x0 + col_w, 124], fill=(*col, 230))
+            sides = [
+                (0, lx, spec["left_title"], spec["left_color"], spec["left_points"]),
+                (1, rx, spec["right_title"], spec["right_color"], spec["right_points"]),
+            ]
+            for s_idx, x0, title, col, pts in sides:
+                lit = step is None or step == 2 or step == s_idx
+                d.rounded_rectangle([x0, 36, x0 + col_w, STAGE_H - 36], radius=22, fill=dim((20, 30, 48, 255), lit), outline=dim((*col, 200), lit), width=3)
+                d.rounded_rectangle([x0, 36, x0 + col_w, 122], radius=22, fill=dim((*col, 230), lit))
+                d.rectangle([x0, 96, x0 + col_w, 124], fill=dim((*col, 230), lit))
                 fh = fit_text(d, title, col_w - 36, 32, 22, bold=True)
                 bb = d.textbbox((0, 0), title, font=fh)
-                d.text((x0 + (col_w - (bb[2] - bb[0])) // 2, 60), title, font=fh, fill=(255, 255, 255, 255))
+                d.text((x0 + (col_w - (bb[2] - bb[0])) // 2, 60), title, font=fh, fill=dim((255, 255, 255, 255), lit))
 
                 fp = get_font(27, bold=False)
                 py = 160
                 for pt in pts:
-                    d.rounded_rectangle([x0 + 22, py, x0 + col_w - 22, py + 148], radius=14, fill=(30, 41, 59, 255))
+                    d.rounded_rectangle([x0 + 22, py, x0 + col_w - 22, py + 148], radius=14, fill=dim((30, 41, 59, 255), lit))
                     lines = wrap_lines(d, pt, fp, col_w - 76)
                     ty = py + max(18, (148 - len(lines) * 34) // 2)
                     for ln in lines[:3]:
-                        d.text((x0 + 40, ty), ln, font=fp, fill=(241, 245, 249, 255))
+                        d.text((x0 + 40, ty), ln, font=fp, fill=dim((241, 245, 249, 255), lit))
                         ty += 34
                     py += 168
 
-            # Center VS pill
             vx, vy = STAGE_W // 2, STAGE_H // 2
-            d.ellipse([vx - 34, vy - 34, vx + 34, vy + 34], fill=(15, 23, 42, 255), outline=(255, 255, 255, 190), width=3)
+            d.ellipse([vx - 34, vy - 34, vx + 34, vy + 34], fill=(15, 23, 42, 255), outline=(255, 255, 255, 220), width=3)
             fvs = get_font(26, bold=True)
             d.text((vx - 17, vy - 15), "VS", font=fvs, fill=(255, 255, 255, 255))
 
@@ -279,14 +296,15 @@ def render_stage_graphic(spec: dict, accent: tuple[int, int, int]) -> Image.Imag
             rail_x = 92
             d.line([(rail_x, top_y + 36), (rail_x, top_y + step_h * (n - 1) + 36)], fill=(71, 85, 105, 255), width=5)
             for i, (label, desc, col) in enumerate(steps):
+                lit = step is None or i <= step
                 cy = top_y + i * step_h
-                d.ellipse([rail_x - 20, cy + 20, rail_x + 20, cy + 60], fill=(*col, 255), outline=(15, 23, 42, 255), width=4)
+                d.ellipse([rail_x - 20, cy + 20, rail_x + 20, cy + 60], fill=dim((*col, 255), lit), outline=(15, 23, 42, 255), width=4)
                 card_h = min(132, step_h - 18)
-                d.rounded_rectangle([144, cy + 4, STAGE_W - 44, cy + 4 + card_h], radius=16, fill=(24, 34, 54, 255), outline=(*col, 180), width=2)
+                d.rounded_rectangle([144, cy + 4, STAGE_W - 44, cy + 4 + card_h], radius=16, fill=dim((24, 34, 54, 255), lit), outline=dim((*col, 200), lit), width=3 if (step is not None and i == step) else 2)
                 fl = fit_text(d, label, STAGE_W - 220, 28, 22, bold=True)
                 fd = fit_text(d, desc, STAGE_W - 220, 28, 20, bold=False)
-                d.text((170, cy + 18), label, font=fl, fill=(*col, 255))
-                d.text((170, cy + 58), desc, font=fd, fill=(241, 245, 249, 255))
+                d.text((170, cy + 18), label, font=fl, fill=dim((*col, 255), lit))
+                d.text((170, cy + 58), desc, font=fd, fill=dim((241, 245, 249, 255), lit))
 
     # Rounded mask & subtle crisp outer glass stroke
     mask = Image.new("L", (STAGE_W, STAGE_H), 0)
@@ -348,6 +366,11 @@ def render_beat_assets(reel: dict, beat: dict, idx: int, asset_dir: str):
     bg.convert("RGB").save(bg_path, quality=94)
     stage.save(stage_path)
 
+    # Save 3 progressive reveal sub-stages so every ~1.8s delivers a fresh visual focus
+    for s_idx in (0, 1, 2):
+        sub_st = stage if s_idx == 2 else render_stage_graphic(beat["visual"], accent, step=s_idx)
+        sub_st.save(os.path.join(asset_dir, f"shot_{idx:02d}_s{s_idx}.png"))
+
     full = bg.copy()
     full.alpha_composite(stage, (STAGE_X, STAGE_Y))
     full.convert("RGB").save(full_path, quality=94)
@@ -369,7 +392,8 @@ def main():
         for idx, beat in enumerate(reel["beats"], 1):
             full_path = os.path.join(asset_dir, f"shot_{idx:02d}.jpg")
             stage_path = os.path.join(asset_dir, f"shot_{idx:02d}_stage.png")
-            if os.path.exists(full_path) and os.path.exists(stage_path) and not args.force:
+            s0_path = os.path.join(asset_dir, f"shot_{idx:02d}_s0.png")
+            if os.path.exists(full_path) and os.path.exists(stage_path) and os.path.exists(s0_path) and not args.force:
                 print(f"    SKIP shot_{idx:02d}", flush=True)
                 continue
             render_beat_assets(reel, beat, idx, asset_dir)

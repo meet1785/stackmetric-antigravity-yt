@@ -58,19 +58,42 @@ def make_bgm(duration_s: float, out_path: str, beats: list[dict] | None = None, 
 
     stereo = np.stack([pad_l + pulse + hiss, pad_r + pulse + hiss], axis=1)
 
-    # Tactile beat-synced UI pop/whoosh cue on every beat cut (beats[1:]) for retention pacing
+    # Opening 0.28s riser sweeps immediately into Beat 1 to reduce 0-2s swipe-aways
+    riser_len = min(n, int(sr * 0.28))
+    rt = np.linspace(0, 0.28, riser_len, endpoint=False)
+    r_freq = 120.0 + 360.0 * (rt / 0.28)
+    riser = np.sin(2 * np.pi * np.cumsum(r_freq) / sr) * (rt / 0.28) * np.exp(-rt * 4.0) * 0.28
+    stereo[:riser_len, 0] += riser
+    stereo[:riser_len, 1] += riser
+
+    # Tactile beat-synced pop cues on main beat cuts + lighter micro-ticks on ~1.8s sub-reveals
     if beats:
         pop_len = int(sr * 0.14)
         pt = np.linspace(0, 0.14, pop_len, endpoint=False)
         freq = 540.0 * np.exp(-pt * 14.0) + 140.0
-        pop_wave = np.sin(2 * np.pi * np.cumsum(freq) / sr) * np.exp(-pt * 24.0) * 0.34
-        for b in beats[1:]:
-            idx0 = int(round(max(0.0, b["start"] - 0.02) * sr))
-            idx1 = min(n, idx0 + pop_len)
-            if idx1 > idx0:
-                seg = pop_wave[:idx1 - idx0]
-                stereo[idx0:idx1, 0] += seg
-                stereo[idx0:idx1, 1] += seg
+        pop_wave = np.sin(2 * np.pi * np.cumsum(freq) / sr) * np.exp(-pt * 24.0) * 0.36
+
+        tick_len = int(sr * 0.045)
+        tt = np.linspace(0, 0.045, tick_len, endpoint=False)
+        tfreq = 680.0 * np.exp(-tt * 22.0) + 220.0
+        tick_wave = np.sin(2 * np.pi * np.cumsum(tfreq) / sr) * np.exp(-tt * 52.0) * 0.13
+
+        for b_i, b in enumerate(beats):
+            if b_i > 0:
+                idx0 = int(round(max(0.0, b["start"] - 0.02) * sr))
+                idx1 = min(n, idx0 + pop_len)
+                if idx1 > idx0:
+                    seg = pop_wave[:idx1 - idx0]
+                    stereo[idx0:idx1, 0] += seg
+                    stereo[idx0:idx1, 1] += seg
+            span = max(0.5, b["end"] - b["start"])
+            for frac in (0.33, 0.67):
+                t_idx0 = int(round((b["start"] + span * frac) * sr))
+                t_idx1 = min(n, t_idx0 + tick_len)
+                if t_idx1 > t_idx0:
+                    tseg = tick_wave[:t_idx1 - t_idx0]
+                    stereo[t_idx0:t_idx1, 0] += tseg
+                    stereo[t_idx0:t_idx1, 1] += tseg
 
     fade = int(sr * 1.2)
     env = np.ones(n, dtype=np.float64)
@@ -91,20 +114,45 @@ def load_beat_layers(asset_dir: str, n_beats: int):
         st = cv2.imread(st_path, cv2.IMREAD_UNCHANGED)
         if bg is None or st is None or st.shape[2] < 4:
             raise FileNotFoundError(f"Missing layered assets for shot_{idx:02d} in {asset_dir}")
-        alpha = st[:, :, 3:4].astype(np.float32) / 255.0
-        st_rgb = st[:, :, :3].astype(np.float32)
+
+        stages = []
+        alphas = []
+        for s_idx in (0, 1, 2):
+            sub_p = os.path.join(asset_dir, f"shot_{idx:02d}_s{s_idx}.png")
+            sub = cv2.imread(sub_p, cv2.IMREAD_UNCHANGED) if os.path.exists(sub_p) else st
+            if sub is None or sub.shape[2] < 4:
+                sub = st
+            stages.append(sub[:, :, :3].astype(np.float32))
+            alphas.append(sub[:, :, 3:4].astype(np.float32) / 255.0)
+
         bg_roi = bg[STAGE_Y:STAGE_Y + STAGE_H, STAGE_X:STAGE_X + STAGE_W].astype(np.float32)
         layers.append({
             "bg": bg,
-            "st": st_rgb,
-            "alpha": alpha,
+            "stages": stages,
+            "alphas": alphas,
             "bg_roi": bg_roi,
         })
     return layers
 
 
 def compose_beat_frame(layer: dict, local_prog: float, beat_idx: int, elapsed_s: float = 1.0) -> np.ndarray:
-    """Animate only inside the chart card stage with crisp 0.22s arrival snap + subtle drift."""
+    """Animate sub-beat card highlights every ~1.8s + 0.22s arrival snap + subtle zoom."""
+    # Progressive 3-stage selection with 0.14 smooth blend across 0.33 / 0.67 boundaries
+    if local_prog < 0.33:
+        st_rgb, st_a = layer["stages"][0], layer["alphas"][0]
+    elif local_prog < 0.47:
+        w = (local_prog - 0.33) / 0.14
+        st_rgb = layer["stages"][0] * (1.0 - w) + layer["stages"][1] * w
+        st_a = layer["alphas"][0] * (1.0 - w) + layer["alphas"][1] * w
+    elif local_prog < 0.67:
+        st_rgb, st_a = layer["stages"][1], layer["alphas"][1]
+    elif local_prog < 0.81:
+        w = (local_prog - 0.67) / 0.14
+        st_rgb = layer["stages"][1] * (1.0 - w) + layer["stages"][2] * w
+        st_a = layer["alphas"][1] * (1.0 - w) + layer["alphas"][2] * w
+    else:
+        st_rgb, st_a = layer["stages"][2], layer["alphas"][2]
+
     # Punchy ease-out arrival snap in first 0.22s so every beat cut hooks the eye
     snap = 0.0
     if 0.0 <= elapsed_s < 0.22:
@@ -121,12 +169,14 @@ def compose_beat_frame(layer: dict, local_prog: float, beat_idx: int, elapsed_s:
         ch = int(round(STAGE_H / scale))
         x1 = (STAGE_W - cw) // 2
         y1 = (STAGE_H - ch) // 2
-        cropped = layer["st"][y1:y1 + ch, x1:x1 + cw]
-        st_anim = cv2.resize(cropped, (STAGE_W, STAGE_H), interpolation=cv2.INTER_LINEAR)
-    else:
-        st_anim = layer["st"]
+        st_rgb = cv2.resize(st_rgb[y1:y1 + ch, x1:x1 + cw], (STAGE_W, STAGE_H), interpolation=cv2.INTER_LINEAR)
+        st_a = cv2.resize(st_a[y1:y1 + ch, x1:x1 + cw], (STAGE_W, STAGE_H), interpolation=cv2.INTER_LINEAR)[:, :, None]
 
-    blended_roi = st_anim * layer["alpha"] + layer["bg_roi"] * (1.0 - layer["alpha"])
+    blended_roi = st_rgb * st_a + layer["bg_roi"] * (1.0 - st_a)
+    if beat_idx > 0 and 0.0 <= elapsed_s < 0.09:
+        flash = 10.0 * (1.0 - elapsed_s / 0.09)
+        blended_roi = np.clip(blended_roi + flash, 0, 255)
+
     frame = layer["bg"].copy()
     frame[STAGE_Y:STAGE_Y + STAGE_H, STAGE_X:STAGE_X + STAGE_W] = blended_roi.astype(np.uint8)
     return frame
