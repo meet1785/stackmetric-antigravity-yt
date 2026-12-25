@@ -92,6 +92,9 @@ def already_covered(title: str, url: str, seen: dict, past_titles: list[str]) ->
     return False
 
 
+BAD_DOMAINS = ("shattered.io", "einpresswire.com", "accesswire.com", "globenewswire.com")
+
+
 def fetch_candidates(seen: dict, past_titles: list[str]) -> list[dict]:
     items = []
     headers = {"User-Agent": "StackMetricNewsBot/1.0"}
@@ -105,7 +108,7 @@ def fetch_candidates(seen: dict, past_titles: list[str]) -> list[dict]:
                 link = (item.findtext("link") or "").strip()
                 desc = clean_html(item.findtext("description") or "")
                 pub = (item.findtext("pubDate") or "").strip()
-                if not title or already_covered(title, link, seen, past_titles):
+                if not title or any(bd in link.lower() for bd in BAD_DOMAINS) or already_covered(title, link, seen, past_titles):
                     continue
                 items.append({
                     "source": source,
@@ -119,27 +122,52 @@ def fetch_candidates(seen: dict, past_titles: list[str]) -> list[dict]:
     return items[:28]
 
 
-def next_publish_slot(extra_taken: set[str] | None = None) -> str:
-    """Pick next open 13:30 UTC (19:00 IST) slot strictly after existing scheduled videos."""
+def next_publish_slot(extra_taken_iso: list[str] | None = None, slot_mode: str = "daily2") -> str:
+    """Pick next open prime daily slot (max 2 Shorts/day, >=4h apart, starting today for latest news)."""
     now = datetime.now(timezone.utc)
-    candidate = datetime(now.year, now.month, now.day, 13, 30, 0, tzinfo=timezone.utc)
-    if candidate <= now + timedelta(minutes=30):
-        candidate += timedelta(days=1)
-
-    taken_dates: set[str] = set(extra_taken or ())
+    existing_dts: list[datetime] = []
+    for raw_iso in (extra_taken_iso or []):
+        try:
+            existing_dts.append(datetime.fromisoformat(raw_iso.replace("Z", "+00:00")))
+        except Exception:
+            pass
     if UPLOAD_LOG_PATH.is_file():
         try:
             log = json.loads(UPLOAD_LOG_PATH.read_text(encoding="utf-8"))
             for row in log:
                 pa = (row.get("publish_at") or "").strip()
-                if len(pa) >= 10:
-                    taken_dates.add(pa[:10])
+                if pa:
+                    try:
+                        existing_dts.append(datetime.fromisoformat(pa.replace("Z", "+00:00")))
+                    except Exception:
+                        pass
         except Exception:
             pass
 
-    while candidate.strftime("%Y-%m-%d") in taken_dates:
-        candidate += timedelta(days=1)
-    return candidate.strftime("%Y-%m-%dT%H:%M:%SZ")
+    if slot_mode == "queue-after":
+        taken_dates = {dt.strftime("%Y-%m-%d") for dt in existing_dts}
+        cand = datetime(now.year, now.month, now.day, 13, 30, 0, tzinfo=timezone.utc)
+        if cand <= now + timedelta(minutes=30):
+            cand += timedelta(days=1)
+        while cand.strftime("%Y-%m-%d") in taken_dates:
+            cand += timedelta(days=1)
+        return cand.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    # daily2: 07:30 UTC (13:00 IST) + 14:30 UTC (20:00 IST), fallback 19:00 UTC (00:30 IST) if 13:30 UTC exists
+    daily_slots = ((7, 30), (14, 30), (19, 0))
+    for day_offset in range(0, 45):
+        day_base = datetime(now.year, now.month, now.day, tzinfo=timezone.utc) + timedelta(days=day_offset)
+        day_events = [dt for dt in existing_dts if dt.date() == day_base.date()]
+        if len(day_events) >= 2:
+            continue
+        for hh, mm in daily_slots:
+            cand = day_base.replace(hour=hh, minute=mm, second=0, microsecond=0)
+            if cand <= now + timedelta(minutes=20):
+                continue
+            if any(abs((cand - dt).total_seconds()) < 4 * 3600 for dt in existing_dts):
+                continue
+            return cand.strftime("%Y-%m-%dT%H:%M:%SZ")
+    return (now + timedelta(days=1)).replace(hour=7, minute=30, second=0, microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def call_gemini(api_key: str, candidates: list[dict], publish_at: str) -> dict:
@@ -149,7 +177,7 @@ def call_gemini(api_key: str, candidates: list[dict], publish_at: str) -> dict:
 Pick the SINGLE highest-impact, most authoritative, data-rich story from these live headlines (prefer reputable outlets like Bloomberg, CNBC, TechCrunch, Livemint, Economic Times, Yahoo Finance, TradingView; skip dubious/spam blogs or duplicate companies already well-covered):
 {json.dumps(candidates, indent=2)}
 
-Return ONE JSON object (no markdown fences) for a 40-50 second YouTube Short with this exact schema:
+Return ONE JSON object (no markdown fences) for a punchy 28-36 second high-retention YouTube Short with this exact schema:
 {{
   "picked_source_title": "<exact title from candidates>",
   "picked_source_link": "<exact link from candidates>",
@@ -160,19 +188,24 @@ Return ONE JSON object (no markdown fences) for a 40-50 second YouTube Short wit
   "category": "Tech Economics",
   "beats": [
     {{
-      "text": "<14-22 crisp spoken words for Beat 1 hook, natural English, avoid acronyms without context>",
+      "text": "<11-18 crisp spoken words; Beat 1 MUST name the entity + shock metric in the first 6 words — NO throat-clearing intros>",
       "tag": "<UPPERCASE 2-4 WORD PILL>",
-      "headline": "<Line 1 max 26 chars>\\n<Line 2 max 26 chars>",
-      "badge": "<UPPERCASE METRIC PILL max 30 chars>",
+      "headline": "<Line 1 max 24 chars>\\n<Line 2 max 24 chars>",
+      "badge": "<UPPERCASE METRIC PILL max 28 chars>",
       "accent": "CYAN",
       "visual": {{ ... }}
     }}
   ]
 }}
 
-STRICT RULES:
-1. "beats" MUST contain EXACTLY 6 beats. Never repeat the same "visual.kind" twice in a row.
-2. Allowed "accent" names: "CYAN", "GREEN", "RED", "AMBER", "BLUE", "PURPLE".
+STRICT RETENTION & FACTUAL RULES:
+1. "beats" MUST contain EXACTLY 6 beats:
+   - Beat 1 (0-3s Hook): Instant payoff/conflict + named company/stat in first 6 words. Zero greetings or "The latest report says...".
+   - Beat 2-3 (Mechanism/Proof): Concrete mechanism & real numbers from the news.
+   - Beat 4 (Pattern Interrupt / Catch): Escalate tension ("Here is the hidden catch..." / business trade-off) to prevent mid-video drop-off.
+   - Beat 5 (Market Impact): Who wins or loses financially.
+   - Beat 6 (Seamless Loop Twist): NEVER say "Follow StackMetric" or "Subscribe now" in spoken audio or badge! End with a sharp final verdict that naturally loops back into Beat 1. Put follow CTAs only in "description".
+2. Never repeat the same "visual.kind" twice in a row. Allowed "accent" names: "CYAN", "GREEN", "RED", "AMBER", "BLUE", "PURPLE".
 3. Allowed "visual" objects (STRICT FACTUAL GROUNDING: NEVER invent numbers, fake rivals like "Rival A", or alter currency units e.g. never turn Rs Crore into B! Only use "bar_chart" or "line_trend" when 2+ real numeric data points appear verbatim in the headline/summary above; otherwise use "flow_diagram", "split_compare", "timeline_steps", or text-based "kpi_hero" cards):
    - {{"kind":"kpi_hero","hero":"$4.5B","hero_label":"SHORT UPPERCASE LABEL","cards":[["LBL1","VAL1","Sub1"],["LBL2","VAL2","Sub2"],["LBL3","VAL3","Sub3"]]}} (exactly 3 cards)
    - {{"kind":"bar_chart","chart_title":"Short Chart Title","labels":["A","B","C"],"values":[10,25,40],"unit":"%","highlight_idx":2}} (3-4 bars, numeric values from story)
@@ -180,7 +213,7 @@ STRICT RULES:
    - {{"kind":"flow_diagram","title":"Short Architecture Flow","nodes":[["Step 1 Title","Short subtitle","CYAN"],["Step 2 Title","Short subtitle","AMBER"],["Step 3 Title","Short subtitle","GREEN"]]}} (EXACTLY 3 nodes)
    - {{"kind":"split_compare","left_title":"OLD MODEL","left_color":"RED","left_points":["Point 1","Point 2"],"right_title":"NEW SHIFT","right_color":"GREEN","right_points":["Point 1","Point 2"]}} (2-3 short points per side, <=42 chars each)
    - {{"kind":"timeline_steps","title":"Short Rollout Timeline","steps":[["Q1","Milestone one","CYAN"],["Q2","Milestone two","BLUE"],["Q3","Milestone three","GREEN"]]}} (EXACTLY 3 steps)
-4. Total spoken length across the 6 beats should be 95-125 words (~42-50 seconds spoken). Double-check spelling on all headlines/badges (real English words only).
+4. Total spoken length across all 6 beats: 78-102 words (~28-36 seconds at +10% pace). Double-check spelling on all headlines/badges.
 5. Include "#Shorts" in "title" and keep title <= 95 chars. No '<' or '>' characters anywhere.
 6. Set "publish_at" to "{publish_at}" (returned verbatim or ignored since we set it).
 """
@@ -380,6 +413,7 @@ def main():
     parser.add_argument("--dry-run", action="store_true", help="Do not update seen_news.json")
     parser.add_argument("--mark-seen", action="store_true", help="Persist chosen news item(s) to seen_news.json")
     parser.add_argument("--count", type=int, default=1, help="Number of Shorts to generate (1-7)")
+    parser.add_argument("--slot-mode", default="daily2", choices=["daily2", "queue-after"], help="Scheduling mode: daily2 (2 prime daily slots starting today) or queue-after")
     parser.add_argument("--output", default=str(DEFAULT_OUT), help="Output JSON config path")
     args = parser.parse_args()
 
@@ -400,11 +434,11 @@ def main():
     candidates = fetch_candidates(seen, past_titles)
     if not candidates:
         raise RuntimeError("No fresh unseen RSS headlines fetched.")
-    print(f"Fetched {len(candidates)} fresh news candidates (target batch={count}).", flush=True)
+    print(f"Fetched {len(candidates)} fresh news candidates (target batch={count}, slot_mode={args.slot_mode}).", flush=True)
 
     reels_out = []
     picked_records = []
-    taken_dates: set[str] = set()
+    taken_isos: list[str] = []
     used_ids: set[str] = set()
     batch_seen = {"hashes": list(seen["hashes"]), "titles": list(seen["titles"])}
 
@@ -416,7 +450,7 @@ def main():
             print(f"  STOP batch at {idx}/{count}: exhausted distinct fresh candidates.", flush=True)
             break
 
-        publish_at = next_publish_slot(extra_taken=taken_dates)
+        publish_at = next_publish_slot(extra_taken_iso=taken_isos, slot_mode=args.slot_mode)
         raw_plan = call_gemini(api_key, avail[:16], publish_at)
         reel, src_title, src_link = validate_and_normalize(raw_plan, publish_at)
 
@@ -424,7 +458,7 @@ def main():
         while reel["id"] in used_ids:
             reel["id"] = f"{base_id[:27]}_{idx + 1}"
         used_ids.add(reel["id"])
-        taken_dates.add(publish_at[:10])
+        taken_isos.append(publish_at)
         reels_out.append(reel)
         picked_records.append((src_title, src_link))
 

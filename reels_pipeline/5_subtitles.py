@@ -53,7 +53,7 @@ def escape_ass(text: str) -> str:
 
 
 def group_prosodic_phrases(words: list[dict], beats: list[dict]) -> list[list[dict]]:
-    """Group aligned words cleanly into balanced 2-4 word phrases with zero 1-word orphans."""
+    """Group aligned words cleanly into fast 1-3 word phrases for high-retention reading speed."""
     phrases, cur = [], []
     n_words = len(words)
     for idx_in_all, w in enumerate(words):
@@ -62,7 +62,7 @@ def group_prosodic_phrases(words: list[dict], beats: list[dict]) -> list[list[di
         ends_clause = w["word"][-1:] in (",", ".", "?", "!", ":", ";", "—")
         hit_beat_end = idx_in_all + 1 < n_words and words[idx_in_all + 1].get("beat") != w.get("beat")
 
-        if hit_beat_end or ends_clause or len(cur) >= 4 or (len(cur) >= 2 and char_len >= 18):
+        if hit_beat_end or ends_clause or len(cur) >= 3 or (len(cur) >= 2 and char_len >= 14):
             phrases.append(cur)
             cur = []
     if cur:
@@ -124,7 +124,7 @@ def main():
                     cur_cursor = w_end
                 k_parts.append(f"{{\\k{dur_cs}}}{escape_ass(w['word'])}")
 
-            line_text = " ".join(k_parts)
+            line_text = "{\\fscx108\\fscy108\\t(0,85,\\fscx100\\fscy100)}" + " ".join(k_parts)
             style = "HookImpact" if start_t < hook_cutoff else "PhrasePop"
             events.append(f"Dialogue: 0,{fmt_ass_time(start_t)},{fmt_ass_time(end_t)},{style},,0,0,0,,{line_text}")
 

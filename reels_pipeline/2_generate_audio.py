@@ -17,7 +17,7 @@ from reels_pipeline.reel_configs import REELS
 BASE = os.path.dirname(os.path.abspath(__file__))
 VOICE = "en-US-BrianNeural"
 TARGET_SR = 48000
-BEAT_GAP_SEC = 0.10
+BEAT_GAP_SEC = 0.05
 
 
 def decode_mp3_to_48k_float(mp3_path: str) -> np.ndarray:
@@ -38,7 +38,7 @@ def trim_silence(samples: np.ndarray, sr: int, thresh: float = 0.004, pad_head_s
 
 
 async def synth_beat(text: str, mp3_path: str) -> list[dict]:
-    comm = edge_tts.Communicate(text, VOICE, rate="+6%", pitch="-1Hz", boundary="WordBoundary")
+    comm = edge_tts.Communicate(text, VOICE, rate="+10%", pitch="-1Hz", boundary="WordBoundary")
     wb = []
     with open(mp3_path, "wb") as f:
         async for chunk in comm.stream():
@@ -111,8 +111,8 @@ async def generate_reel_audio(reel: dict, force: bool = False):
             chunks.append(gap_samples)
             cursor_s += BEAT_GAP_SEC
 
-    # Add crisp 0.25s tail pad so final syllable rings naturally before loop
-    tail_pad = np.zeros(int(0.25 * TARGET_SR), dtype=np.float32)
+    # Tight 0.12s tail pad for seamless loop back into Beat 1
+    tail_pad = np.zeros(int(0.12 * TARGET_SR), dtype=np.float32)
     chunks.append(tail_pad)
     full_pcm = np.concatenate(chunks)
     total_dur = len(full_pcm) / TARGET_SR

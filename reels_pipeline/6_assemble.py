@@ -27,8 +27,8 @@ BGM_GAIN = 0.24
 os.makedirs(OUTPUT, exist_ok=True)
 
 
-def make_bgm(duration_s: float, out_path: str, force: bool = False):
-    if os.path.exists(out_path) and not force:
+def make_bgm(duration_s: float, out_path: str, beats: list[dict] | None = None, force: bool = False):
+    if os.path.exists(out_path) and not force and beats is None:
         info = sf.info(out_path)
         if info.samplerate == 48000 and info.channels == 2 and info.duration >= duration_s + 1.0:
             return
@@ -57,6 +57,21 @@ def make_bgm(duration_s: float, out_path: str, force: bool = False):
     hiss = rng.normal(0, 0.008, n)
 
     stereo = np.stack([pad_l + pulse + hiss, pad_r + pulse + hiss], axis=1)
+
+    # Tactile beat-synced UI pop/whoosh cue on every beat cut (beats[1:]) for retention pacing
+    if beats:
+        pop_len = int(sr * 0.14)
+        pt = np.linspace(0, 0.14, pop_len, endpoint=False)
+        freq = 540.0 * np.exp(-pt * 14.0) + 140.0
+        pop_wave = np.sin(2 * np.pi * np.cumsum(freq) / sr) * np.exp(-pt * 24.0) * 0.34
+        for b in beats[1:]:
+            idx0 = int(round(max(0.0, b["start"] - 0.02) * sr))
+            idx1 = min(n, idx0 + pop_len)
+            if idx1 > idx0:
+                seg = pop_wave[:idx1 - idx0]
+                stereo[idx0:idx1, 0] += seg
+                stereo[idx0:idx1, 1] += seg
+
     fade = int(sr * 1.2)
     env = np.ones(n, dtype=np.float64)
     env[:fade] = np.linspace(0, 1, fade)
@@ -88,13 +103,18 @@ def load_beat_layers(asset_dir: str, n_beats: int):
     return layers
 
 
-def compose_beat_frame(layer: dict, local_prog: float, beat_idx: int) -> np.ndarray:
-    """Animate only inside the chart card stage while keeping outer header/footer crystal sharp."""
-    # Alternate subtle push-in and pull-out inside stage mask
+def compose_beat_frame(layer: dict, local_prog: float, beat_idx: int, elapsed_s: float = 1.0) -> np.ndarray:
+    """Animate only inside the chart card stage with crisp 0.22s arrival snap + subtle drift."""
+    # Punchy ease-out arrival snap in first 0.22s so every beat cut hooks the eye
+    snap = 0.0
+    if 0.0 <= elapsed_s < 0.22:
+        u = 1.0 - (elapsed_s / 0.22)
+        snap = 0.055 * (u ** 3)
+
     if beat_idx % 2 == 0:
-        scale = 1.0 + 0.04 * local_prog
+        scale = 1.0 + 0.045 * local_prog + snap
     else:
-        scale = 1.04 - 0.04 * local_prog
+        scale = 1.045 - 0.045 * local_prog + snap
 
     if abs(scale - 1.0) > 1e-4:
         cw = int(round(STAGE_W / scale))
@@ -150,7 +170,7 @@ def assemble_reel(reel: dict, force: bool = False):
     assert n_beats == len(reel["beats"]), f"Beat count mismatch for {reel_id}"
 
     print(f"\n=== Assembling Beat-Synced Reel: {reel_id} ({n_beats} beats, {duration:.2f}s) ===", flush=True)
-    make_bgm(duration, bgm_path, force=force)
+    make_bgm(duration, bgm_path, beats=beats, force=force)
     layers = load_beat_layers(asset_dir, n_beats)
 
     ass_escaped = ass_path.replace("\\", "/").replace(":", "\\:")
@@ -197,13 +217,13 @@ def assemble_reel(reel: dict, force: bool = False):
                 b_span = max(0.05, b_meta["end"] - b_meta["start"])
                 local_prog = min(1.0, max(0.0, (t - b_meta["start"]) / b_span))
 
-                frame = compose_beat_frame(layers[b_idx], local_prog, b_idx)
+                elapsed_in_beat = t - b_meta["start"]
+                frame = compose_beat_frame(layers[b_idx], local_prog, b_idx, elapsed_s=elapsed_in_beat)
 
                 if b_idx > 0:
                     if b_idx != last_beat_seen:
-                        prev_last_frame = compose_beat_frame(layers[b_idx - 1], 1.0, b_idx - 1)
+                        prev_last_frame = compose_beat_frame(layers[b_idx - 1], 1.0, b_idx - 1, elapsed_s=1.0)
                         last_beat_seen = b_idx
-                    elapsed_in_beat = t - b_meta["start"]
                     if 0.0 <= elapsed_in_beat < XFADE_SEC and prev_last_frame is not None:
                         alpha_new = elapsed_in_beat / XFADE_SEC
                         frame = cv2.addWeighted(prev_last_frame, 1.0 - alpha_new, frame, alpha_new, 0)

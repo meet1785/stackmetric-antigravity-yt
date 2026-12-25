@@ -2,8 +2,8 @@ name: StackMetric Daily YouTube Short
 
 on:
   schedule:
-    # Runs daily at 11:00 UTC (16:30 IST) and schedules Shorts for next open 13:30 UTC (19:00 IST) slot
-    - cron: "0 11 * * *"
+    # Runs daily at 04:00 UTC (09:30 IST) to publish 2 latest-news Shorts on the same day
+    - cron: "0 4 * * *"
   workflow_dispatch:
     inputs:
       dry_run:
@@ -12,9 +12,9 @@ on:
         default: false
         type: boolean
       count:
-        description: "Number of Shorts to generate and schedule (1 daily, up to 7 for weekly batch)"
+        description: "Number of Shorts to generate and schedule (default 2 daily, up to 7)"
         required: false
-        default: "1"
+        default: "2"
         type: string
 
 permissions:
@@ -44,15 +44,15 @@ jobs:
       - name: Install Python dependencies
         run: python -m pip install --upgrade pip && pip install -r requirements.txt
 
-      - name: Fetch news and plan Short with Gemini
+      - name: Fetch news and plan Shorts with Gemini
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
-          COUNT="${{ inputs.count || '1' }}"
+          COUNT="${{ inputs.count || '2' }}"
           if [ "${{ inputs.dry_run }}" = "true" ]; then
-            python -u reels_pipeline/0_fetch_news.py --count "$COUNT" --dry-run
+            python -u reels_pipeline/0_fetch_news.py --count "$COUNT" --slot-mode daily2 --dry-run
           else
-            python -u reels_pipeline/0_fetch_news.py --count "$COUNT" --mark-seen
+            python -u reels_pipeline/0_fetch_news.py --count "$COUNT" --slot-mode daily2 --mark-seen
           fi
 
       - name: Render, verify, and schedule YouTube Short
