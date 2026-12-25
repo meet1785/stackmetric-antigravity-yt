@@ -38,7 +38,9 @@ GEMINI_MODELS = ("gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-flash-late
 
 RSS_FEEDS = [
     ("TechCrunch", "https://techcrunch.com/feed/"),
+    ("CNBC-Tech", "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=19854910"),
     ("GoogleNews-AI", "https://news.google.com/rss/search?q=AI+infrastructure+OR+OpenAI+OR+Anthropic+OR+Nvidia+revenue&hl=en-US&gl=US&ceid=US:en"),
+    ("GoogleNews-Chips-Cloud", "https://news.google.com/rss/search?q=Nvidia+OR+TSMC+OR+AMD+OR+Broadcom+data+center&hl=en-US&gl=US&ceid=US:en"),
     ("GoogleNews-Fintech-India", "https://news.google.com/rss/search?q=RBI+fintech+OR+UPI+OR+India+semiconductor+OR+data+center+investment&hl=en-IN&gl=IN&ceid=IN:en"),
     ("HackerNews", "https://hnrss.org/frontpage?count=15"),
 ]
@@ -114,17 +116,17 @@ def fetch_candidates(seen: dict, past_titles: list[str]) -> list[dict]:
                 })
         except Exception as e:
             print(f"  WARN feed {source}: {e}", flush=True)
-    return items[:16]
+    return items[:28]
 
 
-def next_publish_slot() -> str:
+def next_publish_slot(extra_taken: set[str] | None = None) -> str:
     """Pick next open 13:30 UTC (19:00 IST) slot strictly after existing scheduled videos."""
     now = datetime.now(timezone.utc)
     candidate = datetime(now.year, now.month, now.day, 13, 30, 0, tzinfo=timezone.utc)
     if candidate <= now + timedelta(minutes=30):
         candidate += timedelta(days=1)
 
-    taken_dates: set[str] = set()
+    taken_dates: set[str] = set(extra_taken or ())
     if UPLOAD_LOG_PATH.is_file():
         try:
             log = json.loads(UPLOAD_LOG_PATH.read_text(encoding="utf-8"))
@@ -144,7 +146,7 @@ def call_gemini(api_key: str, candidates: list[dict], publish_at: str) -> dict:
     today_ymd = datetime.now(timezone.utc).strftime("%Y%m%d")
     prompt = f"""You are the lead content producer for StackMetric (@stackmetric), a data-driven Tech Economics, AI Infrastructure, and Fintech YouTube Shorts channel.
 
-Pick the SINGLE highest-impact, most numeric/architecture-rich story from these live headlines:
+Pick the SINGLE highest-impact, most authoritative, data-rich story from these live headlines (prefer reputable outlets like Bloomberg, CNBC, TechCrunch, Livemint, Economic Times, Yahoo Finance, TradingView; skip dubious/spam blogs or duplicate companies already well-covered):
 {json.dumps(candidates, indent=2)}
 
 Return ONE JSON object (no markdown fences) for a 40-50 second YouTube Short with this exact schema:
@@ -153,7 +155,7 @@ Return ONE JSON object (no markdown fences) for a 40-50 second YouTube Short wit
   "picked_source_link": "<exact link from candidates>",
   "id": "{today_ymd}_<short_snake_slug_max_20_chars>",
   "title": "<curiosity + concrete metric title ending with #Shorts, max 95 chars>",
-  "description": "<line 1 hook <145 chars -> [Pinned Link]\\n\\nKey takeaways:\\n- bullet 1\\n- bullet 2\\n- bullet 3\\n\\nWeekly Brief (Newsletter): [Placeholder: stackmetric.substack.com]\\nAI Disclosure: Voiceover and motion charts assisted by AI tools.\\n\\nQuestion CTA?\\nFollow @stackmetric for visual fintech & AI architecture breakdowns.\\n#Tag1 #Tag2 #Tag3 #Shorts>",
+  "description": "<line 1 hook <145 chars with concrete fact\\n\\nKey takeaways:\\n- bullet 1\\n- bullet 2\\n- bullet 3\\n\\nAI Disclosure: Voiceover and motion charts assisted by AI tools.\\n\\nQuestion CTA?\\nFollow @stackmetric for visual fintech & AI architecture breakdowns.\\n#Tag1 #Tag2 #Tag3 #Shorts>",
   "tags": ["Tag1", "Tag2", "Tag3", "Tag4", "Tag5", "StackMetric"],
   "category": "Tech Economics",
   "beats": [
@@ -376,10 +378,12 @@ def validate_and_normalize(raw: dict, publish_at: str) -> tuple[dict, str, str]:
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--dry-run", action="store_true", help="Do not update seen_news.json")
-    parser.add_argument("--mark-seen", action="store_true", help="Persist chosen news item to seen_news.json")
+    parser.add_argument("--mark-seen", action="store_true", help="Persist chosen news item(s) to seen_news.json")
+    parser.add_argument("--count", type=int, default=1, help="Number of Shorts to generate (1-7)")
     parser.add_argument("--output", default=str(DEFAULT_OUT), help="Output JSON config path")
     args = parser.parse_args()
 
+    count = max(1, min(7, args.count))
     load_dotenv(ROOT / ".env")
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
@@ -396,23 +400,49 @@ def main():
     candidates = fetch_candidates(seen, past_titles)
     if not candidates:
         raise RuntimeError("No fresh unseen RSS headlines fetched.")
-    print(f"Fetched {len(candidates)} fresh news candidates.", flush=True)
+    print(f"Fetched {len(candidates)} fresh news candidates (target batch={count}).", flush=True)
 
-    publish_at = next_publish_slot()
-    raw_plan = call_gemini(api_key, candidates, publish_at)
-    reel, src_title, src_link = validate_and_normalize(raw_plan, publish_at)
+    reels_out = []
+    picked_records = []
+    taken_dates: set[str] = set()
+    used_ids: set[str] = set()
+    batch_seen = {"hashes": list(seen["hashes"]), "titles": list(seen["titles"])}
+
+    for idx in range(count):
+        avail = [c for c in candidates if not already_covered(c["title"], c["link"], batch_seen, past_titles)]
+        if not avail:
+            if idx == 0:
+                raise RuntimeError("No unseen candidates available.")
+            print(f"  STOP batch at {idx}/{count}: exhausted distinct fresh candidates.", flush=True)
+            break
+
+        publish_at = next_publish_slot(extra_taken=taken_dates)
+        raw_plan = call_gemini(api_key, avail[:16], publish_at)
+        reel, src_title, src_link = validate_and_normalize(raw_plan, publish_at)
+
+        base_id = reel["id"]
+        while reel["id"] in used_ids:
+            reel["id"] = f"{base_id[:27]}_{idx + 1}"
+        used_ids.add(reel["id"])
+        taken_dates.add(publish_at[:10])
+        reels_out.append(reel)
+        picked_records.append((src_title, src_link))
+
+        h = hashlib.sha256((src_link or src_title).encode("utf-8")).hexdigest()[:16]
+        batch_seen["hashes"].append(h)
+        batch_seen["titles"].append(src_title)
+        print(f"  [{idx + 1}/{count}] {reel['id']} -> {reel['publish_at']} | {reel['title']}", flush=True)
+        print(f"          Source: {src_title}", flush=True)
 
     out_path = Path(args.output)
-    out_path.write_text(json.dumps([reel], indent=2, ensure_ascii=False), encoding="utf-8")
-    print(f"OK Generated Short config -> {out_path}", flush=True)
-    print(f"   ID: {reel['id']} | Slot: {reel['publish_at']}", flush=True)
-    print(f"   Title ({len(reel['title'])}c): {reel['title']}", flush=True)
-    print(f"   Source: {src_title}", flush=True)
+    out_path.write_text(json.dumps(reels_out, indent=2, ensure_ascii=False), encoding="utf-8")
+    print(f"OK Generated {len(reels_out)} Short config(s) -> {out_path}", flush=True)
 
     if args.mark_seen and not args.dry_run:
-        h = hashlib.sha256((src_link or src_title).encode("utf-8")).hexdigest()[:16]
-        seen["hashes"].append(h)
-        seen["titles"].append(src_title)
+        for src_title, src_link in picked_records:
+            h = hashlib.sha256((src_link or src_title).encode("utf-8")).hexdigest()[:16]
+            seen["hashes"].append(h)
+            seen["titles"].append(src_title)
         seen["hashes"] = seen["hashes"][-300:]
         seen["titles"] = seen["titles"][-300:]
         SEEN_PATH.write_text(json.dumps(seen, indent=2, ensure_ascii=False), encoding="utf-8")

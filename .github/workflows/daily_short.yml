@@ -11,6 +11,11 @@ on:
         required: false
         default: false
         type: boolean
+      count:
+        description: "Number of Shorts to generate and schedule (1 daily, up to 7 for weekly batch)"
+        required: false
+        default: "1"
+        type: string
 
 permissions:
   contents: write
@@ -18,7 +23,7 @@ permissions:
 jobs:
   generate-and-publish:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 35
 
     steps:
       - name: Checkout repository
@@ -43,10 +48,11 @@ jobs:
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
+          COUNT="${{ inputs.count || '1' }}"
           if [ "${{ inputs.dry_run }}" = "true" ]; then
-            python -u reels_pipeline/0_fetch_news.py --dry-run
+            python -u reels_pipeline/0_fetch_news.py --count "$COUNT" --dry-run
           else
-            python -u reels_pipeline/0_fetch_news.py --mark-seen
+            python -u reels_pipeline/0_fetch_news.py --count "$COUNT" --mark-seen
           fi
 
       - name: Render, verify, and schedule YouTube Short
@@ -84,5 +90,6 @@ jobs:
           git add reels_pipeline/upload_log.json reels_pipeline/seen_news.json
           if ! git diff --cached --quiet; then
             git commit -m "chore: log daily scheduled StackMetric Short"
+            git pull --rebase origin main || true
             git push
           fi

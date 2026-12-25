@@ -21,12 +21,13 @@ SCOPES = [
     "https://www.googleapis.com/auth/youtube.upload",
     "https://www.googleapis.com/auth/youtube.readonly",
 ]
+BASE = Path(__file__).resolve().parent
 ROOT = Path(r"C:\Users\MEET\Downloads\stackmetric-antigravity-yt\stackmetric-antigravity-yt")
 TOKEN_PATH = ROOT / "token.json"
 SECRETS_PATH = ROOT / "client_secrets.json"
 CHANNEL_ID = "UC4mvKqaT4zpBtmlJXZLtyTA"
-OUTPUT_DIR = Path(r"c:\Users\MEET\Downloads\ai-video-editor\reels_pipeline\output")
-LOG_PATH = Path(r"c:\Users\MEET\Downloads\ai-video-editor\reels_pipeline\upload_log.json")
+OUTPUT_DIR = BASE / "output"
+LOG_PATH = BASE / "upload_log.json"
 
 
 def _oauth_local_server(flow):
@@ -202,6 +203,7 @@ def main():
     verify(yt)
 
     results = []
+    missing = []
     for reel in REELS:
         reel_id = reel["id"]
         mp4_path = OUTPUT_DIR / f"{reel_id}.mp4"
@@ -209,7 +211,8 @@ def main():
             print(f"  SKIP (already uploaded): {reel_id}")
             continue
         if not mp4_path.exists() or mp4_path.stat().st_size < 500_000:
-            print(f"  SKIP (missing MP4): {reel_id}")
+            print(f"  SKIP (missing MP4): {reel_id} ({mp4_path})")
+            missing.append(reel_id)
             continue
 
         print(f"\n=== Uploading: {reel['title']} ===")
@@ -221,6 +224,8 @@ def main():
         time.sleep(3)
 
     print(f"\nDONE — {len(results)} reels scheduled on StackMetric. Log: {LOG_PATH}")
+    if missing and args.strict_auth:
+        raise RuntimeError(f"Expected MP4s missing for upload: {missing}")
 
 
 if __name__ == "__main__":
